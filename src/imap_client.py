@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import socket
+import ssl
 from typing import TYPE_CHECKING
 
 from imap_tools import MailBox, MailboxFolderSelectError, MailboxLoginError, MailMessage  # type: ignore[attr-defined]
@@ -86,6 +87,21 @@ class ImapEmailFetcher:
         except imaplib.IMAP4.error as e:
             if "SEARCH command error" in str(e):
                 raise UserException(f'Invalid search query, please check the syntax: "{query}"')
+        except (ssl.SSLError, ConnectionError, TimeoutError) as e:
+            # imap_tools issues the IMAP SEARCH/FETCH lazily, as the generator above is
+            # iterated, so a TLS connection dropped mid-read surfaces here rather than at
+            # login. These are socket-level errors (e.g. ssl.SSLEOFError "EOF occurred in
+            # violation of protocol") and are NOT imaplib.IMAP4.error, so neither handler
+            # here caught them and they propagated as an opaque internal error. Surface them
+            # the way a connection failure at login already is - as a clear user error.
+            # Deliberately narrow: a local disk failure while writing the CSV or an
+            # attachment raises a plain OSError, which is not matched by any of these.
+            raise UserException(
+                f"The connection to the IMAP server '{self.config.host}' was lost while reading "
+                f"messages: {e}. This is usually a temporary network or mail server problem - "
+                f"please re-run the extraction. If it keeps happening, check the mail server's "
+                f"connection limits and TLS settings."
+            ) from e
         except UnicodeError as e:
             raise UserException(
                 "UnicodeError Encountered\n\n"
