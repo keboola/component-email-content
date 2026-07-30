@@ -1,5 +1,7 @@
 import json
 import os
+import ssl
+import tempfile
 import unittest
 from unittest import mock
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -13,6 +15,7 @@ from component import (
 )
 from configuration import CONNECTION_METHOD_GRAPH, CONNECTION_METHOD_IMAP, Configuration
 from graph_client import GraphEmailFetcher
+from imap_client import ImapEmailFetcher
 
 
 class TestComponent(unittest.TestCase):
@@ -370,6 +373,91 @@ class TestValidation(unittest.TestCase):
                 download_attachments=False,
             )
         self.assertIn("Nothing selected for download", str(cm.exception))
+
+
+class TestImapConnectionLostDuringFetch(unittest.TestCase):
+    """A TLS/socket drop while reading messages surfaces as a UserException, not an internal error.
+
+    ``imap_tools`` issues the IMAP SEARCH/FETCH lazily, as the generator returned by
+    ``fetch()`` is iterated, so a connection dropped mid-read raises ``ssl.SSLEOFError``
+    inside the write loop. That is not an ``imaplib.IMAP4.error``, so it escaped both
+    existing handlers in ``ImapEmailFetcher.fetch()`` and the job died with an opaque
+    internal error (exit 2) instead of a clear user error (exit 1).
+    """
+
+    @staticmethod
+    def _messages(exc=None):
+        """A lazy message generator that either yields nothing or raises on first iteration."""
+
+        def generator():
+            if exc is not None:
+                raise exc
+            return
+            yield  # pragma: no cover - unreachable, makes this a generator
+
+        return generator()
+
+    def _fetcher(self, exc=None):
+        config = MagicMock()
+        config.query = "ALL"
+        config.date_since = None
+        config.host = "imap.example.com"
+        config.user_name = "user@example.com"
+        config.attachment_pattern = None
+
+        # The client is injected below, so the real connection setup must not run.
+        patcher = patch.object(ImapEmailFetcher, "_init_imap_client", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        fetcher = ImapEmailFetcher(MagicMock(), config)
+        client = MagicMock()
+        client.folder.get.return_value = "INBOX"
+        client.fetch.return_value = self._messages(exc)
+        fetcher._imap_client = client
+        return fetcher
+
+    def _output_table(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".csv", delete=False)
+        tmp.close()
+        self.addCleanup(os.unlink, tmp.name)
+        table = MagicMock()
+        table.full_path = tmp.name
+        return table
+
+    def _fetch(self, fetcher):
+        return fetcher.fetch(
+            self._output_table(),
+            download_content=True,
+            download_attachments=False,
+            mark_seen=False,
+        )
+
+    def test_ssl_eof_raises_user_exception(self):
+        # The exact failure observed in production.
+        exc = ssl.SSLEOFError("EOF occurred in violation of protocol (_ssl.c:2501)")
+        with self.assertRaises(UserException) as cm:
+            self._fetch(self._fetcher(exc))
+        message = str(cm.exception)
+        self.assertIn("connection to the IMAP server", message)
+        self.assertIn("was lost while reading messages", message)
+
+    def test_connection_reset_raises_user_exception(self):
+        with self.assertRaises(UserException):
+            self._fetch(self._fetcher(ConnectionResetError("Connection reset by peer")))
+
+    def test_local_os_error_is_not_reclassified(self):
+        # Guards the narrowness: a local disk failure is a plain OSError and must still
+        # surface as an internal error, not be mislabelled as a mail server problem.
+        with self.assertRaises(OSError) as cm:
+            self._fetch(self._fetcher(OSError(28, "No space left on device")))
+        self.assertNotIsInstance(cm.exception, UserException)
+
+    def test_successful_fetch_is_unaffected(self):
+        # Happy path: no exception, the output table is still returned as before.
+        fetcher = self._fetcher()
+        results = self._fetch(fetcher)
+        self.assertEqual(len(results), 1)
 
 
 if __name__ == "__main__":
