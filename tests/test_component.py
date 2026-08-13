@@ -7,6 +7,12 @@ from unittest import mock
 from unittest.mock import MagicMock, PropertyMock, patch
 
 from freezegun import freeze_time
+from imap_tools import (  # type: ignore[attr-defined]
+    MailboxFetchError,
+    MailboxFolderStatusValueError,
+    MailboxUidsError,
+    UnexpectedCommandStatusError,
+)
 from keboola.component.exceptions import UserException
 
 from component import (
@@ -375,15 +381,8 @@ class TestValidation(unittest.TestCase):
         self.assertIn("Nothing selected for download", str(cm.exception))
 
 
-class TestImapConnectionLostDuringFetch(unittest.TestCase):
-    """A TLS/socket drop while reading messages surfaces as a UserException, not an internal error.
-
-    ``imap_tools`` issues the IMAP SEARCH/FETCH lazily, as the generator returned by
-    ``fetch()`` is iterated, so a connection dropped mid-read raises ``ssl.SSLEOFError``
-    inside the write loop. That is not an ``imaplib.IMAP4.error``, so it escaped both
-    existing handlers in ``ImapEmailFetcher.fetch()`` and the job died with an opaque
-    internal error (exit 2) instead of a clear user error (exit 1).
-    """
+class _ImapFetchTestBase(unittest.TestCase):
+    """Fixtures for driving ``ImapEmailFetcher.fetch()`` with a lazily-failing message generator."""
 
     @staticmethod
     def _messages(exc=None):
@@ -433,6 +432,17 @@ class TestImapConnectionLostDuringFetch(unittest.TestCase):
             mark_seen=False,
         )
 
+
+class TestImapConnectionLostDuringFetch(_ImapFetchTestBase):
+    """A TLS/socket drop while reading messages surfaces as a UserException, not an internal error.
+
+    ``imap_tools`` issues the IMAP SEARCH/FETCH lazily, as the generator returned by
+    ``fetch()`` is iterated, so a connection dropped mid-read raises ``ssl.SSLEOFError``
+    inside the write loop. That is not an ``imaplib.IMAP4.error``, so it escaped both
+    existing handlers in ``ImapEmailFetcher.fetch()`` and the job died with an opaque
+    internal error (exit 2) instead of a clear user error (exit 1).
+    """
+
     def test_ssl_eof_raises_user_exception(self):
         # The exact failure observed in production.
         exc = ssl.SSLEOFError("EOF occurred in violation of protocol (_ssl.c:2501)")
@@ -458,6 +468,57 @@ class TestImapConnectionLostDuringFetch(unittest.TestCase):
         fetcher = self._fetcher()
         results = self._fetch(fetcher)
         self.assertEqual(len(results), 1)
+
+
+class TestImapServerRejectsCommandDuringFetch(_ImapFetchTestBase):
+    """A "NO"/"BAD" IMAP reply while reading messages surfaces as a UserException.
+
+    ``imap_tools`` issues the IMAP UID SEARCH/FETCH lazily, as the generator returned by
+    ``fetch()`` is iterated, so a command the server rejects mid-read raises one of the
+    ``UnexpectedCommandStatusError`` subclasses (``MailboxFetchError``, ``MailboxUidsError``,
+    ...) inside the write loop. Those live in ``imap_tools``' own hierarchy
+    (``ImapToolsError`` -> ``Exception``); they are neither an ``imaplib.IMAP4.error`` nor a
+    socket error, so they escaped every handler in ``ImapEmailFetcher.fetch()`` and the job
+    died with an opaque internal error (exit 2) instead of a clear user error (exit 1).
+    """
+
+    def test_fetch_rejected_by_server_raises_user_exception(self):
+        # The exact failure observed in production: the server answered a mid-read UID FETCH
+        # with NO. str(exc) reproduces the log line byte-for-byte.
+        exc = MailboxFetchError(command_result=("NO", [b"System Error (Failure)"]), expected="OK")
+        self.assertEqual(
+            str(exc),
+            'Response status "OK" expected, but "NO" received. Data: [b\'System Error (Failure)\']',
+        )
+
+        with self.assertRaises(UserException) as cm:
+            self._fetch(self._fetcher(exc))
+        message = str(cm.exception)
+        self.assertIn("rejected a command while reading messages", message)
+        # The server's own reply must reach the user, it is the only actionable detail.
+        self.assertIn("System Error (Failure)", message)
+
+    def test_uid_search_rejected_by_server_raises_user_exception(self):
+        # The UID SEARCH is issued by the same lazy generator, so it fails at the same place.
+        exc = MailboxUidsError(command_result=("BAD", [b"Could not parse command"]), expected="OK")
+        with self.assertRaises(UserException) as cm:
+            self._fetch(self._fetcher(exc))
+        self.assertIn("Could not parse command", str(cm.exception))
+
+    def test_unrelated_imap_tools_error_is_not_reclassified(self):
+        # Guards the narrowness: the handler is scoped to UnexpectedCommandStatusError, not to
+        # the whole ImapToolsError hierarchy, so a non-command error still surfaces as before.
+        with self.assertRaises(MailboxFolderStatusValueError) as cm:
+            self._fetch(self._fetcher(MailboxFolderStatusValueError("bad status value")))
+        self.assertNotIsInstance(cm.exception, UserException)
+
+    def test_local_os_error_is_still_not_reclassified(self):
+        # imap_tools errors do not derive from OSError, so adding the handler above must not
+        # start swallowing local disk failures.
+        self.assertFalse(issubclass(UnexpectedCommandStatusError, OSError))
+        with self.assertRaises(OSError) as cm:
+            self._fetch(self._fetcher(OSError(28, "No space left on device")))
+        self.assertNotIsInstance(cm.exception, UserException)
 
 
 if __name__ == "__main__":
