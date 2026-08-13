@@ -8,7 +8,13 @@ import socket
 import ssl
 from typing import TYPE_CHECKING
 
-from imap_tools import MailBox, MailboxFolderSelectError, MailboxLoginError, MailMessage  # type: ignore[attr-defined]
+from imap_tools import (  # type: ignore[attr-defined]
+    MailBox,
+    MailboxFolderSelectError,
+    MailboxLoginError,
+    MailMessage,
+    UnexpectedCommandStatusError,
+)
 from keboola.component.dao import FileDefinition
 from keboola.component.exceptions import UserException
 from keboola.utils import header_normalizer
@@ -101,6 +107,24 @@ class ImapEmailFetcher:
                 f"messages: {e}. This is usually a temporary network or mail server problem - "
                 f"please re-run the extraction. If it keeps happening, check the mail server's "
                 f"connection limits and TLS settings."
+            ) from e
+        except UnexpectedCommandStatusError as e:
+            # imap_tools issues the IMAP UID SEARCH/FETCH lazily, as the generator above is
+            # iterated, so a command the server answers with "NO"/"BAD" mid-read surfaces here
+            # rather than at login - e.g. 'Response status "OK" expected, but "NO" received.
+            # Data: [b'System Error (Failure)']'. imap_tools raises its own error hierarchy
+            # (ImapToolsError -> Exception), which is NOT an imaplib.IMAP4.error and not a
+            # socket error, so none of the handlers here caught it and it propagated as an
+            # opaque internal error. Surface it the way a lost connection already is - as a
+            # clear user error carrying the server's own reply.
+            # Deliberately narrow: this is only "the mail server rejected an IMAP command".
+            # A local disk failure while writing the CSV or an attachment raises a plain
+            # OSError, which is unrelated to this hierarchy and still surfaces as before.
+            raise UserException(
+                f"The IMAP server '{self.config.host}' rejected a command while reading messages: {e}. "
+                f"This is usually a temporary mail server problem - please re-run the extraction. "
+                f"If it keeps happening, check the search query syntax and the mailbox/folder "
+                f"permissions with your mail server administrator."
             ) from e
         except UnicodeError as e:
             raise UserException(
