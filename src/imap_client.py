@@ -275,4 +275,30 @@ class ImapEmailFetcher:
     def close(self):
         """Close the IMAP connection."""
         if self._imap_client is not None:
-            self._imap_client.logout()
+            try:
+                self._imap_client.logout()
+            except (
+                imaplib.IMAP4.error,
+                UnexpectedCommandStatusError,
+                ssl.SSLError,
+                ConnectionError,
+                TimeoutError,
+            ) as e:
+                # LOGOUT is a full round-trip to the mail server, issued after every message
+                # has already been read and written. A session the server or the network has
+                # since dropped therefore fails here, at teardown. imaplib wraps the socket
+                # error as imaplib.IMAP4.abort ("socket error: EOF occurred in violation of
+                # protocol"), which is raised outside fetch() and so was matched by none of
+                # the handlers there - the run died with an opaque internal error (exit 2)
+                # even though the cause is the same transient mail server / network problem
+                # a drop mid-read already reports clearly. Surface it the same way: the job
+                # still fails, it just fails legibly as a user error (exit 1).
+                # Deliberately narrow: only a failed LOGOUT round-trip is reclassified. A
+                # successful logout is untouched, and a local error that is not an IMAP,
+                # TLS or socket failure (e.g. a plain OSError) still surfaces as before.
+                raise UserException(
+                    f"The connection to the IMAP server '{self.config.host}' was lost while closing "
+                    f"the session: {e}. This is usually a temporary network or mail server problem - "
+                    f"please re-run the extraction. If it keeps happening, check the mail server's "
+                    f"idle/connection timeout and connection limits."
+                ) from e

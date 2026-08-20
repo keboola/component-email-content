@@ -1,3 +1,4 @@
+import imaplib
 import json
 import os
 import ssl
@@ -10,6 +11,7 @@ from freezegun import freeze_time
 from imap_tools import (  # type: ignore[attr-defined]
     MailboxFetchError,
     MailboxFolderStatusValueError,
+    MailboxLogoutError,
     MailboxUidsError,
     UnexpectedCommandStatusError,
 )
@@ -519,6 +521,74 @@ class TestImapServerRejectsCommandDuringFetch(_ImapFetchTestBase):
         with self.assertRaises(OSError) as cm:
             self._fetch(self._fetcher(OSError(28, "No space left on device")))
         self.assertNotIsInstance(cm.exception, UserException)
+
+
+class TestImapLogoutFailure(_ImapFetchTestBase):
+    """A failed IMAP LOGOUT surfaces as a UserException, not an opaque internal error.
+
+    ``ImapEmailFetcher.close()`` issues an IMAP LOGOUT, a full round-trip to the mail
+    server that happens *after* every message has been read and written. If the server or
+    the network has dropped the session by then, imaplib wraps the socket error as
+    ``imaplib.IMAP4.abort`` ("socket error: EOF occurred in violation of protocol"). That
+    is raised outside ``fetch()``, so none of the handlers there matched it and the job
+    died with an opaque internal error (exit 2) - the same transient mail server problem
+    that a drop mid-read already reports as a clear user error (exit 1).
+    """
+
+    def _closing_fetcher(self, exc=None):
+        """A fetcher whose injected client fails (or not) on ``logout()``."""
+        fetcher = self._fetcher()
+        if exc is not None:
+            fetcher._imap_client.logout.side_effect = exc
+        return fetcher
+
+    def test_socket_error_on_logout_raises_user_exception(self):
+        # The exact failure observed in production: imaplib wraps the dropped TLS socket
+        # as IMAP4.abort, and str(exc) reproduces the log line byte-for-byte.
+        exc = imaplib.IMAP4.abort("socket error: EOF occurred in violation of protocol (_ssl.c:2503)")
+        self.assertIsInstance(exc, imaplib.IMAP4.error)
+
+        with self.assertRaises(UserException) as cm:
+            self._closing_fetcher(exc).close()
+        message = str(cm.exception)
+        self.assertIn("connection to the IMAP server", message)
+        self.assertIn("was lost while closing", message)
+        # The server's own wording must reach the user, it is the only actionable detail.
+        self.assertIn("EOF occurred in violation of protocol", message)
+
+    def test_ssl_error_on_logout_raises_user_exception(self):
+        # Not every drop is wrapped by imaplib - a raw TLS error can reach close() too.
+        with self.assertRaises(UserException):
+            self._closing_fetcher(ssl.SSLEOFError("EOF occurred in violation of protocol")).close()
+
+    def test_connection_reset_on_logout_raises_user_exception(self):
+        with self.assertRaises(UserException):
+            self._closing_fetcher(ConnectionResetError("Connection reset by peer")).close()
+
+    def test_server_rejects_logout_raises_user_exception(self):
+        # imap_tools checks the LOGOUT reply for "BYE" and raises its own error otherwise.
+        exc = MailboxLogoutError(command_result=("NO", [b"System Error (Failure)"]), expected="BYE")
+        with self.assertRaises(UserException) as cm:
+            self._closing_fetcher(exc).close()
+        self.assertIn("System Error (Failure)", str(cm.exception))
+
+    def test_local_os_error_on_logout_is_not_reclassified(self):
+        # Guards the narrowness: only IMAP/TLS/socket failures are reclassified, so an
+        # unrelated local error must still surface exactly as it did before.
+        with self.assertRaises(OSError) as cm:
+            self._closing_fetcher(OSError(28, "No space left on device")).close()
+        self.assertNotIsInstance(cm.exception, UserException)
+
+    def test_successful_logout_is_unaffected(self):
+        # Happy path: logout is still called exactly once and close() still returns None.
+        fetcher = self._closing_fetcher()
+        self.assertIsNone(fetcher.close())
+        fetcher._imap_client.logout.assert_called_once_with()
+
+    def test_close_without_client_is_a_noop(self):
+        fetcher = self._fetcher()
+        fetcher._imap_client = None
+        self.assertIsNone(fetcher.close())
 
 
 if __name__ == "__main__":
